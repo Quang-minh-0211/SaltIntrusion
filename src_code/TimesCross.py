@@ -19,12 +19,16 @@ H=horizon, P số patch, d=d_model, k=k_summary):
                       TỪNG điểm của biến mục tiêu (query) cross-attention với toàn bộ
                       tập ngữ cảnh đó. Đầu ra: điểm mục tiêu tinh chỉnh -> head_intra -> (B,H).
 
-  Hợp nhất: ŷ = head_inter + head_intra  (cộng trong không gian dự báo, kiểu RIVF).
+  Hợp nhất 2 nhánh (chọn bằng cờ `fusion`):
+    - "sum"  : ŷ = ŷ_inter + ŷ_intra                                   (cộng trọng số 1, như cũ / kiểu RIVF)
+    - "gate" : g = sigmoid(W_g · [ŷ_inter ; ŷ_intra]) ∈ (0,1)^H theo từng bước horizon,
+               ŷ = g ⊙ ŷ_inter + (1 - g) ⊙ ŷ_intra                      (cổng học được, phụ thuộc dữ liệu)
 
 Cờ (một chuỗi mỗi thành phần, "none" để tắt — giống intra_mode/channel_mode của RIVF):
   inter_mode  : "attn" | "none"            bật/tắt nhánh inter
   intra_mode  : "attn" | "none"            bật/tắt nhánh intra  (phải còn >= 1 nhánh)
   inter_scope : "all"  | "ci"              inter trộn xuyên biến hay độc lập từng biến
+  fusion      : "sum"  | "gate"            hợp nhất 2 nhánh: cộng thẳng hay cổng gate học được
   lag_tag     : True/False                 gắn embedding (biến, vị trí patch) — CƠ CHẾ TRỄ.
                                            Tắt -> rơi về kiểu "cùng thời điểm" như Crossformer.
   k_summary   : số vector tóm tắt mỗi patch (1 ~ gần TimeXer; lớn ~ gần giữ nguyên điểm)
@@ -107,7 +111,7 @@ class TimesCross(nn.Module):
                  d_model=128, patch_len=6, stride=6, target_idx=0,
                  n_heads=8, n_layers=2, k_summary=4, dropout=0.1,
                  inter_mode="attn", intra_mode="attn", inter_scope="all",
-                 lag_tag=True, revin_mode="all", stats_token=False,
+                 fusion="sum", lag_tag=True, revin_mode="all", stats_token=False,
                  use_future=False, **kwargs):
         super().__init__()
         if kwargs:
@@ -118,12 +122,15 @@ class TimesCross(nn.Module):
             raise ValueError("phải bật ít nhất một nhánh")
         if inter_scope not in ("all", "ci"):
             raise ValueError("inter_scope phải là 'all' hoặc 'ci'")
+        if fusion not in ("sum", "gate"):
+            raise ValueError("fusion phải là 'sum' hoặc 'gate'")
         if d_model % n_heads != 0:
             n_heads = 1
 
         self.horizon, self.patch_len, self.stride = horizon, patch_len, stride
         self.target_idx, self.use_future, self.aux_loss = target_idx, use_future, None
         self.inter_mode, self.intra_mode, self.inter_scope = inter_mode, intra_mode, inter_scope
+        self.fusion = fusion
         self.lag_tag = lag_tag
         self.pad = (stride - (context_len - patch_len) % stride) % stride
         self.num_patch = (context_len + self.pad - patch_len) // stride + 1
@@ -159,6 +166,16 @@ class TimesCross(nn.Module):
             self.head_intra = nn.Sequential(nn.Flatten(1), nn.Dropout(dropout),
                                             nn.Linear(P * patch_len * d_model, horizon))
 
+        # ---- cổng hợp nhất (chỉ tạo khi fusion="gate" VÀ cả hai nhánh cùng bật) ----
+        self.gate = None
+        if fusion == "gate":
+            if inter_mode == "attn" and intra_mode == "attn":
+                # vào: [ŷ_inter ; ŷ_intra] (2H)  ->  ra: g (H), một trọng số cho mỗi bước horizon
+                self.gate = nn.Linear(2 * horizon, horizon)
+            else:
+                print("[CẢNH BÁO] fusion='gate' cần cả hai nhánh cùng bật; "
+                      "chỉ có một nhánh nên bỏ qua gate, dùng thẳng đầu ra nhánh đó.")
+
     def _patchify(self, x):                          # (B, C, L) -> (B, C, P, patch_len)
         if self.pad > 0:
             x = F.pad(x, (0, self.pad), mode="replicate")
@@ -171,7 +188,7 @@ class TimesCross(nn.Module):
         P, S = self.num_patch, self.patch_len
         cond = self.stats_proj(self.revin.stats()) if self.stats_proj is not None else None  # (B,d)
 
-        y = 0.0
+        y_inter = y_intra = None
 
         # ---------- nhánh INTER ----------
         if self.inter_mode == "attn":
@@ -186,7 +203,7 @@ class TimesCross(nn.Module):
             else:                                    # channel-independent: attention trong từng biến
                 z = tok.reshape(B * C, P, -1)
                 z = self.inter_enc(z).reshape(B, C, P, -1)
-            y = y + self.head_inter(z[:, self.target_idx])      # (B, H)
+            y_inter = self.head_inter(z[:, self.target_idx])      # (B, H)
 
         # ---------- nhánh INTRA ----------
         if self.intra_mode == "attn":
@@ -210,7 +227,17 @@ class TimesCross(nn.Module):
                 q = q + cond[:, None, :]
             for blk in self.intra_blocks:
                 q = blk(q, context)
-            y = y + self.head_intra(self.intra_norm(q))          # (B, H)
+            y_intra = self.head_intra(self.intra_norm(q))        # (B, H)
+
+        # ---------- hợp nhất 2 nhánh ----------
+        if y_inter is not None and y_intra is not None:
+            if self.gate is not None:                            # "gate": cổng học được theo từng bước horizon
+                g = torch.sigmoid(self.gate(torch.cat([y_inter, y_intra], dim=-1)))  # (B, H)
+                y = g * y_inter + (1.0 - g) * y_intra
+            else:                                                # "sum": cộng thẳng, trọng số 1 (mặc định)
+                y = y_inter + y_intra
+        else:                                                    # chỉ một nhánh bật
+            y = y_inter if y_inter is not None else y_intra
 
         return self.revin.denormalize_target(y, self.target_idx)
 
@@ -222,14 +249,17 @@ if __name__ == "__main__":
     cnt = lambda m: sum(p.numel() for p in m.parameters())
     B, L, C = 4, 168, 3
     for H in (6, 12, 24):
-        for im, ia, sc in [("attn", "attn", "all"), ("attn", "none", "all"),
-                           ("none", "attn", "all"), ("attn", "attn", "ci")]:
+        for im, ia, sc, fu in [("attn", "attn", "all", "sum"),
+                               ("attn", "attn", "all", "gate"),
+                               ("attn", "none", "all", "sum"),
+                               ("none", "attn", "all", "sum"),
+                               ("attn", "attn", "ci", "gate")]:
             m = TimesCross(input_size=C, context_len=L, horizon=H, d_model=128, target_idx=1,
-                           inter_mode=im, intra_mode=ia, inter_scope=sc, k_summary=4,
+                           inter_mode=im, intra_mode=ia, inter_scope=sc, fusion=fu, k_summary=4,
                            lag_tag=True, stats_token=True)
             x = torch.randn(B, L, C)
             out = m(x); out.sum().backward()
             ng = [n for n, p in m.named_parameters() if p.grad is None]
-            assert out.shape == (B, H) and not ng, (H, im, ia, sc, ng)
+            assert out.shape == (B, H) and not ng, (H, im, ia, sc, fu, ng)
         print(f"H={H:>2}  full params={cnt(m):>10,}")
     print("OK.")
